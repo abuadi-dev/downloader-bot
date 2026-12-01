@@ -268,7 +268,21 @@ async def to_mp3(u: Update, c: ContextTypes.DEFAULT_TYPE):
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
+def _add_health():
+    # health route so uptime monitors get 200 on /health (keeps the free host awake)
+    import tornado.web, tornado.routing
+    from telegram.ext._utils import webhookhandler as wh
+    class Health(tornado.web.RequestHandler):
+        def get(self): self.write("ok")
+        def head(self): self.set_status(200)
+    orig = wh.WebhookAppClass.__init__
+    def init(self, *a, **k):
+        orig(self, *a, **k)
+        self.wildcard_router.rules.insert(0, tornado.routing.Rule(tornado.routing.PathMatches(r"/health/?"), Health))
+    wh.WebhookAppClass.__init__ = init
+
 def main():
+    _add_health()
     app = Application.builder().token(TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler(["start", "help"], start, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle))
