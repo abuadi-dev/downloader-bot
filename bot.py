@@ -25,6 +25,69 @@ class TooLong(Exception):
 URL_RE = re.compile(r"https?://\S+")
 sem = asyncio.Semaphore(1)  # one download at a time (free host is small)
 hits = {}
+
+OWNER_ID = 1700794283  # owner Telegram id (private chat only)
+UP_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UP_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+
+def today():
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+def platform_of(url):
+    u = url.lower()
+    for name, keys in (("tiktok", ("tiktok.",)), ("instagram", ("instagram.", "instagr.am")),
+                       ("facebook", ("facebook.", "fb.watch", "fb.com")), ("x", ("twitter.", "x.com", "t.co/")),
+                       ("youtube", ("youtube.", "youtu.be"))):
+        if any(k in u for k in keys):
+            return name
+    return "other"
+
+async def rcall(cmds):
+    """Run Redis commands through Upstash REST pipeline. Never raises: stats must not break the bot."""
+    if not (UP_URL and UP_TOKEN):
+        return None
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=6) as h:
+            r = await h.post(UP_URL + "/pipeline", json=cmds, headers={"Authorization": "Bearer " + UP_TOKEN})
+            return [x.get("result") for x in r.json()]
+    except Exception:
+        return None
+
+async def stat(*names, uid=None):
+    d = today()
+    cmds = []
+    for n in names:
+        cmds += [["HINCRBY", "stats:total", n, 1], ["HINCRBY", "stats:" + d, n, 1]]
+    if uid is not None:
+        cmds.append(["HSETNX", "users", str(uid), d])
+    res = await rcall(cmds)
+    if uid is not None and res and res[-1] == 1:
+        await rcall([["HINCRBY", "stats:total", "new_users", 1], ["HINCRBY", "stats:" + d, "new_users", 1]])
+
+async def stats_text():
+    days = [time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400 * i)) for i in range(7)]
+    res = await rcall([["HLEN", "users"], ["HGETALL", "stats:total"]] + [["HGETALL", "stats:" + x] for x in days])
+    if not res:
+        return "الإحصائيات غير متاحة حالياً (التخزين غير متصل)."
+    def h(x):
+        x = x or []
+        return {x[i]: int(x[i + 1]) for i in range(0, len(x) - 1, 2)}
+    tot, dd = h(res[1]), [h(r) for r in res[2:]]
+    def line(t):
+        plats = ", ".join(f"{p} {t.get('dl_'+p, 0)}" for p in ("tiktok", "instagram", "facebook", "x", "youtube", "other") if t.get("dl_" + p))
+        return (f"تحميلات: {t.get('downloads', 0)} ({plats or '-'})\n"
+                f"MP3: {t.get('mp3_ok', 0)} من {t.get('mp3_taps', 0)} ضغطة\n"
+                f"مرفوض: طويل {t.get('rej_long', 0)} | كبير {t.get('rej_big', 0)} | فشل {t.get('rej_fail', 0)} | حد الساعة {t.get('rej_rate', 0)} | بدون اشتراك {t.get('gate_blocked', 0)}")
+    return (f"📊 الإحصائيات\nالمستخدمون (فريدون): {res[0]}\nجدد اليوم: {dd[0].get('new_users', 0)}\n\n"
+            f"اليوم ({days[0]} UTC):\n{line(dd[0])}\n\nآخر 7 أيام:\n"
+            f"تحميلات: {sum(x.get('downloads', 0) for x in dd)} | MP3: {sum(x.get('mp3_ok', 0) for x in dd)} | مستخدمون جدد: {sum(x.get('new_users', 0) for x in dd)}\n\n"
+            f"الإجمالي:\n{line(tot)}")
+
+async def stats_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id != OWNER_ID:
+        return
+    await u.message.reply_text(await stats_text())
 urls = {}  # short key -> url (memory only; callback_data/quote are the restart-proof fallbacks)
 
 def cb_data(url):
@@ -119,24 +182,31 @@ async def subscribed(u: Update, c: ContextTypes.DEFAULT_TYPE) -> bool:
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if not await subscribed(u, c):
         return
+    await stat(uid=u.effective_user.id)
     await u.message.reply_text(WELCOME)
 
 async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if not await subscribed(u, c):
+        await stat("gate_blocked", uid=u.effective_user.id)
         return
     m = URL_RE.search(u.message.text or "")
     if not m:
+        await stat(uid=u.effective_user.id)
         await u.message.reply_text("ابعتلي رابط فيديو.")
         return
+    plat = platform_of(m.group(0))
     if not allowed(u.effective_user.id):
+        await stat("rej_rate", uid=u.effective_user.id)
         await u.message.reply_text("وصلت الحد (5 بالساعة). جرب بعد شوي.")
         return
+    await stat("requests", uid=u.effective_user.id)
     msg = await u.message.reply_text("⏳ عم أنزّل...")
     d = tempfile.mkdtemp()
     try:
         async with sem:
             path = await asyncio.get_running_loop().run_in_executor(None, download, m.group(0), d)
         if not path or os.path.getsize(path) > MAX_MB * 1024 * 1024:
+            await stat("rej_big")
             await msg.edit_text("الفيديو أكبر من 50 ميجا أو ما قدرت أنزله.")
             return
         with open(path, "rb") as f:
@@ -144,10 +214,13 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 f, reply_to_message_id=u.message.message_id, supports_streaming=True, read_timeout=120, write_timeout=120,
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تحويل لصوت MP3", callback_data=cb_data(m.group(0)))]]))
         await msg.delete()
+        await stat("downloads", "dl_" + plat)
     except TooLong:
+        await stat("rej_long")
         await msg.edit_text("الفيديو أطول من دقيقتين ونصف. أرسل فيديو أقصر.")
     except Exception as e:
         err = str(e).lower()
+        await stat("rej_big" if ("larger than" in err or "max-filesize" in err) else "rej_fail")
         if "sign in" in err or "bot" in err or "login" in err or "cookies" in err:
             t = "الموقع حاجب التحميل من السيرفر (بدو تسجيل دخول). جرب رابط ثاني."
         elif "larger than" in err or "max-filesize" in err:
@@ -164,7 +237,9 @@ async def to_mp3(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if not q.message or q.message.chat.type != "private":
         return
     if not await subscribed(u, c):
+        await stat("gate_blocked", uid=u.effective_user.id)
         return
+    await stat("mp3_taps", uid=u.effective_user.id)
     url = source_url(q)
     if not url:
         await q.message.reply_text("ما لقيت الرابط الأصلي. ابعت الرابط مرة ثانية.")
@@ -184,7 +259,9 @@ async def to_mp3(u: Update, c: ContextTypes.DEFAULT_TYPE):
             await q.message.reply_audio(f, caption="@downloadTikTOK2028_BOT", performer="@downloadTikTOK2028_BOT",
                                         title=title, read_timeout=120, write_timeout=120)
         await msg.delete()
+        await stat("mp3_ok")
     except TooLong:
+        await stat("rej_long")
         await msg.edit_text("الفيديو أطول من دقيقتين ونصف.")
     except Exception:
         await msg.edit_text("ما قدرت أحوّل لصوت. جرب مرة ثانية.")
@@ -195,6 +272,7 @@ def main():
     app = Application.builder().token(TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler(["start", "help"], start, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle))
+    app.add_handler(CommandHandler("stats", stats_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(CallbackQueryHandler(to_mp3, pattern="^mp3[|#]"))
     port = int(os.environ.get("PORT", "10000"))
     base = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("WEBHOOK_URL")
