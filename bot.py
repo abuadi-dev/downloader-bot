@@ -69,7 +69,8 @@ def download_audio(url, d):
             raise TooLong()
         y.download([url])
     files = glob.glob(os.path.join(d, "a.mp3"))
-    return files[0] if files else None
+    title = ((info or {}).get("title") or "Audio")[:64]
+    return (files[0] if files else None), title
 
 def download(url, d):
     opts = {
@@ -175,12 +176,13 @@ async def to_mp3(u: Update, c: ContextTypes.DEFAULT_TYPE):
     d = tempfile.mkdtemp()
     try:
         async with sem:
-            path = await asyncio.get_running_loop().run_in_executor(None, download_audio, url, d)
+            path, title = await asyncio.get_running_loop().run_in_executor(None, download_audio, url, d)
         if not path or os.path.getsize(path) > MAX_MB * 1024 * 1024:
             await msg.edit_text("ملف الصوت أكبر من 50 ميجا أو ما قدرت أحوّله.")
             return
         with open(path, "rb") as f:
-            await q.message.reply_audio(f, read_timeout=120, write_timeout=120)
+            await q.message.reply_audio(f, caption="@downloadTikTOK2028_BOT", performer="@downloadTikTOK2028_BOT",
+                                        title=title, read_timeout=120, write_timeout=120)
         await msg.delete()
     except TooLong:
         await msg.edit_text("الفيديو أطول من دقيقتين ونصف.")
