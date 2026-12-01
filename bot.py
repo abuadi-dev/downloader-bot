@@ -120,8 +120,8 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 def main():
     app = Application.builder().token(TOKEN).concurrent_updates(True).build()
-    app.add_handler(CommandHandler(["start", "help"], start))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle))
+    app.add_handler(CommandHandler(["start", "help"], start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle))
     port = int(os.environ.get("PORT", "10000"))
     base = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("WEBHOOK_URL")
     if base:  # webhook mode: Telegram wakes the free host when a message arrives
