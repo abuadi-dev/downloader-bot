@@ -1,4 +1,4 @@
-import os, re, time, glob, shutil, asyncio, tempfile
+import os, re, time, glob, shutil, asyncio, tempfile, subprocess
 import yt_dlp
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
@@ -6,6 +6,22 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 TOKEN = os.environ["BOT_TOKEN"]
 MAX_MB = 50
 PER_HOUR = 5
+CHANNEL = os.environ.get("CHANNEL", "")  # e.g. @mychannel; empty = no subscription check
+WELCOME = """🎬 أهلاً بك في بوت تحميل الفيديوهات!
+
+📥 أرسل رابط الفيديو من أي منصة:
+• TikTok
+• Instagram
+• Facebook
+• X (Twitter)
+• وغيرها...
+
+🚀 وسنقوم بإرسال الفيديو إليك مباشرة.
+
+⏱️ الحد الأقصى لمدة الفيديو: دقيقتان ونصف."""
+MAX_SECONDS = 150
+class TooLong(Exception):
+    pass
 URL_RE = re.compile(r"https?://\S+")
 sem = asyncio.Semaphore(1)  # one download at a time (free host is small)
 hits = {}
@@ -29,17 +45,47 @@ def download(url, d):
         "socket_timeout": 20, "retries": 2,
     }
     with yt_dlp.YoutubeDL(opts) as y:
+        info = y.extract_info(url, download=False)
+        dur = (info or {}).get("duration")
+        if dur and dur > MAX_SECONDS:
+            raise TooLong()
         y.download([url])
     files = glob.glob(os.path.join(d, "v.*"))
-    return files[0] if files else None
+    if not files:
+        return None
+    try:  # some sites don't report duration up front: check the real file
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "default=nw=1:nk=1", files[0]],
+                             capture_output=True, text=True, timeout=20).stdout.strip()
+        if out and float(out) > MAX_SECONDS + 1:
+            raise TooLong()
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return files[0]
+
+async def subscribed(u: Update, c: ContextTypes.DEFAULT_TYPE) -> bool:
+    """True if the user is in CHANNEL (bot must be admin there). Fails closed on any error."""
+    if not CHANNEL:
+        return True
+    try:
+        m = await c.bot.get_chat_member(CHANNEL, u.effective_user.id)
+        if m.status in ("member", "administrator", "creator", "restricted"):
+            return True
+    except Exception:
+        await u.message.reply_text("تعذّر التحقق من الاشتراك الآن. جرب مرة ثانية بعد شوي.")
+        return False
+    await u.message.reply_text(
+        f"لازم تشترك بالقناة أولاً: {CHANNEL}\nبعد ما تشترك ابعتلي الرابط مرة ثانية.")
+    return False
 
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    await u.message.reply_text(
-        "ابعتلي رابط فيديو (تيك توك، تويتر/X، فيسبوك، يوتيوب...) وبرجعلك الفيديو.\n"
-        "الحد 50 ميجا، و5 فيديوهات بالساعة. بعض الروابط ممكن تفشل.\n"
-        "للاستخدام الشخصي، واحترم حقوق أصحاب المحتوى.")
+    if not await subscribed(u, c):
+        return
+    await u.message.reply_text(WELCOME)
 
 async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if not await subscribed(u, c):
+        return
     m = URL_RE.search(u.message.text or "")
     if not m:
         await u.message.reply_text("ابعتلي رابط فيديو.")
@@ -58,6 +104,8 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
         with open(path, "rb") as f:
             await u.message.reply_video(f, supports_streaming=True, read_timeout=120, write_timeout=120)
         await msg.delete()
+    except TooLong:
+        await msg.edit_text("الفيديو أطول من دقيقتين ونصف. أرسل فيديو أقصر.")
     except Exception as e:
         err = str(e).lower()
         if "sign in" in err or "bot" in err or "login" in err or "cookies" in err:
