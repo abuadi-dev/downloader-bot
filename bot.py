@@ -1,7 +1,7 @@
 import os, re, time, glob, shutil, asyncio, tempfile, subprocess
 import yt_dlp
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
 TOKEN = os.environ["BOT_TOKEN"]
 MAX_MB = 50
@@ -35,6 +35,24 @@ def allowed(uid):
     h.append(now); hits[uid] = h
     return True
 
+def download_audio(url, d):
+    opts = {
+        "outtmpl": os.path.join(d, "a.%(ext)s"),
+        "format": "bestaudio/best",
+        "noplaylist": True, "quiet": True, "no_warnings": True,
+        "max_filesize": 200 * 1024 * 1024,
+        "socket_timeout": 20, "retries": 2,
+        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "128"}],
+    }
+    with yt_dlp.YoutubeDL(opts) as y:
+        info = y.extract_info(url, download=False)
+        dur = (info or {}).get("duration")
+        if dur and dur > MAX_SECONDS:
+            raise TooLong()
+        y.download([url])
+    files = glob.glob(os.path.join(d, "a.mp3"))
+    return files[0] if files else None
+
 def download(url, d):
     opts = {
         "outtmpl": os.path.join(d, "v.%(ext)s"),
@@ -64,6 +82,7 @@ def download(url, d):
     return files[0]
 
 async def subscribed(u: Update, c: ContextTypes.DEFAULT_TYPE) -> bool:
+    reply = u.callback_query.message.reply_text if u.callback_query else u.message.reply_text
     """True if the user is in CHANNEL (bot must be admin there). Fails closed on any error."""
     if not CHANNEL:
         return True
@@ -72,9 +91,9 @@ async def subscribed(u: Update, c: ContextTypes.DEFAULT_TYPE) -> bool:
         if m.status in ("member", "administrator", "creator", "restricted"):
             return True
     except Exception:
-        await u.message.reply_text("تعذّر التحقق من الاشتراك الآن. جرب مرة ثانية بعد شوي.")
+        await reply("تعذّر التحقق من الاشتراك الآن. جرب مرة ثانية بعد شوي.")
         return False
-    await u.message.reply_text(
+    await reply(
         f"لازم تشترك بالقناة أولاً: {CHANNEL}\nبعد ما تشترك ابعتلي الرابط مرة ثانية.")
     return False
 
@@ -102,7 +121,9 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
             await msg.edit_text("الفيديو أكبر من 50 ميجا أو ما قدرت أنزله.")
             return
         with open(path, "rb") as f:
-            await u.message.reply_video(f, supports_streaming=True, read_timeout=120, write_timeout=120)
+            await u.message.reply_video(
+                f, supports_streaming=True, read_timeout=120, write_timeout=120,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تحويل لصوت MP3", callback_data="mp3")]]))
         await msg.delete()
     except TooLong:
         await msg.edit_text("الفيديو أطول من دقيقتين ونصف. أرسل فيديو أقصر.")
@@ -118,10 +139,44 @@ async def handle(u: Update, c: ContextTypes.DEFAULT_TYPE):
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
+async def to_mp3(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    await q.answer()
+    if not q.message or q.message.chat.type != "private":
+        return
+    if not await subscribed(u, c):
+        return
+    src = q.message.reply_to_message
+    m = URL_RE.search((src.text or "") if src else "")
+    if not m:
+        await q.message.reply_text("ما لقيت الرابط الأصلي. ابعت الرابط مرة ثانية.")
+        return
+    if not allowed(u.effective_user.id):
+        await q.message.reply_text("وصلت الحد (5 بالساعة). جرب بعد شوي.")
+        return
+    msg = await q.message.reply_text("⏳ عم أحوّل لصوت...")
+    d = tempfile.mkdtemp()
+    try:
+        async with sem:
+            path = await asyncio.get_running_loop().run_in_executor(None, download_audio, m.group(0), d)
+        if not path or os.path.getsize(path) > MAX_MB * 1024 * 1024:
+            await msg.edit_text("ملف الصوت أكبر من 50 ميجا أو ما قدرت أحوّله.")
+            return
+        with open(path, "rb") as f:
+            await q.message.reply_audio(f, read_timeout=120, write_timeout=120)
+        await msg.delete()
+    except TooLong:
+        await msg.edit_text("الفيديو أطول من دقيقتين ونصف.")
+    except Exception:
+        await msg.edit_text("ما قدرت أحوّل لصوت. جرب مرة ثانية.")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
 def main():
     app = Application.builder().token(TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler(["start", "help"], start, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle))
+    app.add_handler(CallbackQueryHandler(to_mp3, pattern="^mp3$"))
     port = int(os.environ.get("PORT", "10000"))
     base = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("WEBHOOK_URL")
     if base:  # webhook mode: Telegram wakes the free host when a message arrives
