@@ -5,7 +5,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQu
 
 TOKEN = os.environ["BOT_TOKEN"]
 MAX_MB = 50
-PER_HOUR = 5
+PER_HOUR = 0  # 0 = no hourly limit
 CHANNEL = os.environ.get("CHANNEL", "")  # e.g. @mychannel; empty = no subscription check
 WELCOME = """🎬 أهلاً بك في بوت تحميل الفيديوهات!
 
@@ -108,6 +108,7 @@ def source_url(q):
     return m.group(0) if m else None
 
 def allowed(uid):
+    if PER_HOUR <= 0: return True
     now = time.time()
     h = [t for t in hits.get(uid, []) if now - t < 3600]
     if len(h) >= PER_HOUR:
